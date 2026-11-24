@@ -1,130 +1,186 @@
 import {
+  afterNextRender,
   ChangeDetectionStrategy,
-  ChangeDetectorRef,
   Component,
-  EventEmitter,
-  HostBinding,
+  ComponentRef,
+  DestroyRef,
+  effect,
   inject,
-  Input,
-  OnDestroy,
-  Output,
-  ViewChild,
+  input,
+  model,
+  output,
+  signal,
+  Type,
+  viewChild,
+  ViewContainerRef,
 } from '@angular/core';
+import { takeUntilDestroyed, toObservable } from '@angular/core/rxjs-interop';
+
+import { MatMiniFabAnchor } from '@angular/material/button';
+import { MatIcon } from '@angular/material/icon';
 
 import { FsApiFile } from '@firestitch/api';
 import { FsFile } from '@firestitch/file';
 
-import { Observable, of, Subject } from 'rxjs';
-import { switchMap, takeUntil } from 'rxjs/operators';
+import { from, Observable, of } from 'rxjs';
+import { switchMap, tap } from 'rxjs/operators';
 
-import { PdfViewerComponent, RenderTextMode, PdfViewerModule } from 'ng2-pdf-viewer';
-import { MatMiniFabAnchor } from '@angular/material/button';
-import { MatIcon } from '@angular/material/icon';
-import { NgClass } from '@angular/common';
+// Types only: a value import would put ng2-pdf-viewer, and the pdf.js it imports (about
+// 500 KB), in the bundle of every screen that imports this component, shown or not.
+import type { PdfViewerComponent, RenderTextMode } from 'ng2-pdf-viewer';
 
+
+export type FsPdfViewerSource = string | ArrayBuffer | Blob | Uint8Array | URL | FsFile | FsApiFile;
 
 @Component({
-    selector: 'fs-pdf-viewer',
-    templateUrl: './pdf-viewer.component.html',
-    styleUrls: ['./pdf-viewer.component.scss'],
-    changeDetection: ChangeDetectionStrategy.OnPush,
-    standalone: true,
-    imports: [
-        MatMiniFabAnchor,
-        MatIcon,
-        PdfViewerModule,
-        NgClass,
-    ],
+  selector: 'fs-pdf-viewer',
+  templateUrl: './pdf-viewer.component.html',
+  styleUrls: ['./pdf-viewer.component.scss'],
+  changeDetection: ChangeDetectionStrategy.OnPush,
+  standalone: true,
+  imports: [
+    MatMiniFabAnchor,
+    MatIcon,
+  ],
+  host: {
+    '[style.background-color]': 'backgroundColor()',
+  },
 })
-export class FsPdfViewerComponent implements OnDestroy {
+export class FsPdfViewerComponent {
 
-  @ViewChild(PdfViewerComponent)
+  public pdf = input<FsPdfViewerSource>();
+  public height = input<string | number>();
+  public renderText = input(true);
+  public zoomEnabled = input(true);
+  public zoom = model(1);
+  // Left unset, ng2-pdf-viewer uses its own default, RenderTextMode.ENABLED
+  public renderTextMode = input<RenderTextMode>();
+  public backgroundColor = input('rgb(232, 232, 235)');
+
+  public pageRenderer = output();
+  public init = output();
+
+  public src = signal<string | Uint8Array>(null);
+  public rendered = signal(false);
   public pdfViewer: PdfViewerComponent;
 
-  @Input()
-  public set pdf(pdf: string | ArrayBuffer | Blob | Uint8Array | URL | FsFile | FsApiFile) {
-    this.rendered = false;
-    if (pdf instanceof FsApiFile || pdf instanceof FsFile || pdf instanceof Blob) {
-      of(null)
-        .pipe(
-          switchMap(() => {
-            if (pdf instanceof FsApiFile) {
-              return pdf.blob;
-            } else if (pdf instanceof FsFile) {
-              return of(pdf.file);
-            }
+  private _viewerContainer = viewChild.required('viewer', { read: ViewContainerRef });
+  private _viewerRef = signal<ComponentRef<PdfViewerComponent>>(null);
+  private _destroyRef = inject(DestroyRef);
 
-            return of(pdf);
-          }),
-          switchMap((blob: any) => {
-            return new Observable((observer) => {
-              const fileReader = new FileReader();
-              fileReader.onload = () => {
-                observer.next(new Uint8Array(fileReader.result as ArrayBuffer));
-                observer.complete();
-              };
-              fileReader.onerror = (e) => {
-                observer.error(e);
-              };
+  constructor() {
+    toObservable(this.pdf)
+      .pipe(
+        tap(() => this.rendered.set(false)),
+        switchMap((pdf) => this._toSrc(pdf)),
+        tap((src) => this.src.set(src)),
+        takeUntilDestroyed(),
+      )
+      .subscribe();
 
-              fileReader.readAsArrayBuffer(blob);
-            });
-          }),
-          takeUntil(this._destroy$),
-        )
-        .subscribe((data: any) => {
-          this.src = data;
-          this._cdRef.markForCheck();
-        });
-    } else if (pdf instanceof ArrayBuffer) {
-      this.src = new Uint8Array(pdf);
-    } else if (typeof pdf === 'string') {
-      this.src = pdf.toString();
-    } else {
-      this.src = null;
-    }
+    afterNextRender(() => this._loadViewer());
+
+    // The viewer is created in code, so its inputs are passed here rather than bound in the template
+    effect(() => {
+      const viewerRef = this._viewerRef();
+      if (!viewerRef) {
+        return;
+      }
+
+      viewerRef.setInput('src', this.src());
+      viewerRef.setInput('zoom', this.zoom());
+      viewerRef.setInput('render-text', this.renderText());
+      if (this.renderTextMode() !== undefined) {
+        viewerRef.setInput('render-text-mode', this.renderTextMode());
+      }
+      viewerRef.location.nativeElement.classList.toggle('rendered', this.rendered());
+    });
   }
-  @Input() public height;
-  @Input() public renderText = true;
-  @Input() public zoomEnabled = true;
-  @Input() public zoom = 1;
-  @Input() public renderTextMode: RenderTextMode = RenderTextMode.ENABLED;
 
-  @Input()
-  @HostBinding('style.background-color')
-  public backgroundColor = 'rgb(232, 232, 235)';
+  public zoomIn(): void {
+    this.zoom.update((zoom) => zoom + .25);
+  }
 
-  @Output() public pageRenderer = new EventEmitter();
-  @Output() public init = new EventEmitter();
+  public zoomOut(): void {
+    this.zoom.update((zoom) => Math.max(zoom - .25, 0.1));
+  }
 
-  public src: string | Uint8Array;
-  public rendered = false;
+  // ng2-pdf-viewer and pdf.js download as their own chunk, the first time a viewer is shown
+  private _loadViewer(): void {
+    from(import('ng2-pdf-viewer'))
+      .pipe(
+        tap((ng2PdfViewer) => this._createViewer(ng2PdfViewer.PdfViewerComponent)),
+        takeUntilDestroyed(this._destroyRef),
+      )
+      .subscribe();
+  }
 
-  private _destroy$ = new Subject();
-  private _cdRef = inject(ChangeDetectorRef);
+  private _createViewer(viewerType: Type<PdfViewerComponent>): void {
+    const viewerRef = this._viewerContainer().createComponent(viewerType);
+    viewerRef.setInput('autoresize', true);
+    viewerRef.setInput('original-size', false);
+    this.pdfViewer = viewerRef.instance;
 
-  public pageRendered(): void {
-    this.rendered = true;
+    this.pdfViewer.pageRendered
+      .pipe(
+        tap(() => this._pageRendered()),
+        takeUntilDestroyed(this._destroyRef),
+      )
+      .subscribe();
+
+    this.pdfViewer.afterLoadComplete
+      .pipe(
+        tap(() => this.init.emit()),
+        takeUntilDestroyed(this._destroyRef),
+      )
+      .subscribe();
+
+    this._viewerRef.set(viewerRef);
+  }
+
+  private _pageRendered(): void {
+    this.rendered.set(true);
     this.pageRenderer.emit();
     this.pdfViewer.updateSize();
   }
 
-  public loadCompleted(): void {
-    this.init.emit();
+  private _toSrc(pdf: FsPdfViewerSource): Observable<string | Uint8Array> {
+    if (pdf instanceof FsApiFile) {
+      return pdf.blob
+        .pipe(switchMap((blob) => this._readBlob(blob)));
+    }
+
+    if (pdf instanceof FsFile) {
+      return this._readBlob(pdf.file);
+    }
+
+    if (pdf instanceof Blob) {
+      return this._readBlob(pdf);
+    }
+
+    if (pdf instanceof ArrayBuffer) {
+      return of(new Uint8Array(pdf));
+    }
+
+    if (typeof pdf === 'string') {
+      return of(pdf);
+    }
+
+    return of(null);
   }
 
-  public zoomIn(): void {
-    this.zoom += .25;
+  private _readBlob(blob: Blob): Observable<Uint8Array> {
+    return new Observable((observer) => {
+      const fileReader = new FileReader();
+      fileReader.onload = () => {
+        observer.next(new Uint8Array(fileReader.result as ArrayBuffer));
+        observer.complete();
+      };
+      fileReader.onerror = (e) => {
+        observer.error(e);
+      };
 
-  }
-
-  public zoomOut(): void {
-    this.zoom = Math.max(this.zoom - .25, 0.1);
-  }
-
-  public ngOnDestroy(): void {
-    this._destroy$.next(null);
-    this._destroy$.complete();
+      fileReader.readAsArrayBuffer(blob);
+    });
   }
 }
-

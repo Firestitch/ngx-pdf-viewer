@@ -1,5 +1,5 @@
 <div class="container">
-  @if (rendered && zoomEnabled) {
+  @if (rendered() && zoomEnabled()) {
     <div class="action">
       <a
         mat-mini-fab
@@ -17,17 +17,7 @@
       </a>
     </div>
   }
-  <pdf-viewer
-    [ngClass]="{ rendered: rendered }"
-    [autoresize]="true"
-    (page-rendered)="pageRendered()"
-    (after-load-complete)="loadCompleted()"
-    [src]="src"
-    [zoom]="zoom"
-    [render-text]="renderText"
-    [render-text-mode]="renderTextMode"
-    [original-size]="false">
-  </pdf-viewer>
+  <ng-container #viewer></ng-container>
   <!-- <ng-container *ngIf="!src">
   <mat-progress-spinner [mode]="'indeterminate'"></mat-progress-spinner>
 </ng-container> -->
